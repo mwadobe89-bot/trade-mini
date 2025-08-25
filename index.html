@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Trade Mini">
+  <title>Crypto Trade Mini</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    // iOS PWA prompt: install hint
+    window.addEventListener('load', () => {
+      if (!window.matchMedia('(display-mode: standalone)').matches && !localStorage.getItem('installHintShown')) {
+        setTimeout(() => {
+          alert('Aby zainstalować na iOS: udostępnij → "Dodaj do ekranu początkowego".');
+          localStorage.setItem('installHintShown','1');
+        }, 800);
+      }
+    });
+  </script>
+</head>
+<body>
+  <header>
+    <h1>Crypto Trade Mini</h1>
+    <div id="stats">
+      <div><span>Zamknięte:</span> <strong id="closed">0</strong></div>
+      <div><span>Win Rate:</span> <strong id="winrate">0%</strong></div>
+      <div><span>Suma PnL (PLN):</span> <strong id="sumpln">0.00</strong></div>
+    </div>
+  </header>
+
+  <main>
+    <form id="tradeForm">
+      <div class="grid">
+        <label>Coin
+          <input id="coin" placeholder="np. BIO" required />
+        </label>
+
+        <label>Strona
+          <select id="side">
+            <option>Long</option>
+            <option>Short</option>
+          </select>
+        </label>
+
+        <label>Entry (USDC)
+          <input id="entry" type="number" step="0.0000001" min="0" required />
+        </label>
+
+        <label>Budżet (USDC)
+          <input id="budget" type="number" step="0.01" min="0" placeholder="np. 200" />
+        </label>
+
+        <label>Ilość (opcjonalnie)
+          <input id="qty" type="number" step="0.0000001" min="0" placeholder="wyliczy się z budżetu" />
+        </label>
+
+        <label>SL %
+          <input id="slpct" type="number" step="0.01" min="0" value="0.6" />
+        </label>
+
+        <label>TP %
+          <input id="tppct" type="number" step="0.01" min="0" value="1.0" />
+        </label>
+
+        <label>Opłaty % (round-trip)
+          <input id="fees" type="number" step="0.01" min="0" value="0.12" />
+        </label>
+
+        <label>Kurs USDC→PLN
+          <input id="fx" type="number" step="0.0001" min="0" value="4.00" />
+        </label>
+
+        <label>Exit (USDC)
+          <input id="exit" type="number" step="0.0000001" min="0" placeholder="wpisz gdy zamkniesz" />
+        </label>
+      </div>
+
+      <div class="derived">
+        <div>SL Price: <strong id="slprice">–</strong></div>
+        <div>TP Price: <strong id="tpprice">–</strong></div>
+      </div>
+
+      <div class="actions">
+        <button type="submit">Dodaj trade</button>
+        <button type="button" id="reset">Wyczyść formularz</button>
+        <button type="button" id="export">Eksportuj CSV</button>
+      </div>
+    </form>
+
+    <section id="list"></section>
+  </main>
+
+  <footer>
+    <small>Bez gwarancji zysku. Edukacyjnie. Dane lokalne w przeglądarce.</small>
+  </footer>
+
+  <script>
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js');
+    }
+
+    const el = id => document.getElementById(id);
+    const coin = el('coin'), side = el('side'), entry = el('entry'), budget = el('budget'), qty = el('qty');
+    const slpct = el('slpct'), tppct = el('tppct'), fees = el('fees'), fx = el('fx'), exit = el('exit');
+    const slprice = el('slprice'), tpprice = el('tpprice');
+    const list = el('list');
+    const form = el('tradeForm');
+
+    function fmt(n, d=6) { return (n===null||n===undefined||isNaN(n)) ? '' : Number(n).toFixed(d); }
+    function pct(n){ return (n===null||isNaN(n)) ? '' : Number(n).toFixed(2) + '%'; }
+
+    function calcSLTP() {
+      const e = Number(entry.value);
+      const sl = Number(slpct.value)/100;
+      const tp = Number(tppct.value)/100;
+      const s = side.value;
+      if (e>0) {
+        slprice.textContent = s==='Long' ? fmt(e*(1-sl)) : fmt(e*(1+sl));
+        tpprice.textContent = s==='Long' ? fmt(e*(1+tp)) : fmt(e*(1-tp));
+      } else {
+        slprice.textContent = '–';
+        tpprice.textContent = '–';
+      }
+    }
+    [entry, slpct, tppct, side].forEach(x => x.addEventListener('input', calcSLTP));
+    calcSLTP();
+
+    function loadTrades() {
+      try {
+        return JSON.parse(localStorage.getItem('trades_v1')||'[]');
+      } catch(e) { return []; }
+    }
+    function saveTrades(arr) {
+      localStorage.setItem('trades_v1', JSON.stringify(arr));
+    }
+    function effQty(e, b, q) {
+      if (q>0) return q;
+      if (b>0 && e>0) return b/e;
+      return 0;
+    }
+    function feesPct(user, defv) {
+      return user>0 ? user/100 : defv/100;
+    }
+    function rowPnL(t) {
+      // Compute ONLY if exit>0
+      if (!(t.exit>0)) return {grossUSDC:0, feesUSDC:0, netUSDC:0, netPLN:0, closed:false, win:false};
+      const q = t.exitQty>0 ? t.exitQty : t.qty;
+      const gross = (t.side==='Long' ? (t.exit - t.entry) : (t.entry - t.exit)) * q;
+      const fees = ((t.entry*q) + (t.exit*q)) * t.fees;
+      const net = gross - fees;
+      const pln = net * t.fx;
+      return {grossUSDC:gross, feesUSDC:fees, netUSDC:net, netPLN:pln, closed:true, win: net>0};
+    }
+    function render() {
+      const arr = loadTrades();
+      list.innerHTML='';
+      let closed=0, wins=0, sumpln=0;
+      arr.forEach((t, i) => {
+        const r = rowPnL(t);
+        if (r.closed){ closed++; if (r.win) wins++; sumpln += r.netPLN; }
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <div class="row1">
+            <strong>${t.coin}</strong> <span class="badge ${t.side==='Long'?'long':'short'}">${t.side}</span>
+            <span class="muted">Entry:</span> ${fmt(t.entry)} | <span class="muted">Qty:</span> ${fmt(t.qty)}
+          </div>
+          <div class="row2">
+            <span>SL: ${fmt(t.slprice)} (${pct(t.slpct)})</span>
+            <span>TP: ${fmt(t.tpprice)} (${pct(t.tppct)})</span>
+          </div>
+          <div class="row3">
+            <span>Exit: ${t.exit?fmt(t.exit):'—'}</span>
+            <span class="${r.netUSDC>0?'green':(r.netUSDC<0?'red':'')}">PnL: ${fmt(r.netUSDC,2)} USDC | ${fmt(r.netPLN,2)} PLN</span>
+          </div>
+          <div class="row4">
+            <button data-i="${i}" class="edit">Edytuj</button>
+            <button data-i="${i}" class="close">Zamknij</button>
+            <button data-i="${i}" class="del danger">Usuń</button>
+          </div>
+        `;
+        list.appendChild(card);
+      });
+      el('closed').textContent = String(closed);
+      el('winrate').textContent = closed>0 ? (wins/closed*100).toFixed(1)+'%' : '0%';
+      el('sumpln').textContent = sumpln.toFixed(2);
+      attachRowHandlers();
+    }
+
+    function attachRowHandlers() {
+      list.querySelectorAll('button.edit').forEach(b=>b.onclick = () => {
+        const i = Number(b.dataset.i);
+        const t = loadTrades()[i];
+        coin.value = t.coin; side.value = t.side; entry.value = t.entry;
+        budget.value = t.budget||''; qty.value = t.userQty||'';
+        slpct.value = t.slpct; tppct.value = t.tppct; fees.value = (t.fees*100).toFixed(2);
+        fx.value = t.fx; exit.value = t.exit||'';
+        calcSLTP();
+        window.scrollTo({top:0,behavior:'smooth'});
+      });
+      list.querySelectorAll('button.close').forEach(b=>b.onclick = () => {
+        const i = Number(b.dataset.i);
+        const arr = loadTrades();
+        const t = arr[i];
+        const val = prompt('Exit price (USDC):', t.exit ? t.exit : '');
+        if (val!==null && !isNaN(Number(val))) {
+          t.exit = Number(val);
+          arr[i]=t; saveTrades(arr); render();
+        }
+      });
+      list.querySelectorAll('button.del').forEach(b=>b.onclick = () => {
+        const i = Number(b.dataset.i);
+        const arr = loadTrades(); arr.splice(i,1); saveTrades(arr); render();
+      });
+    }
+
+    form.addEventListener('submit', (e)=>{
+      e.preventDefault();
+      const t = {
+        coin: coin.value.trim(),
+        side: side.value,
+        entry: Number(entry.value),
+        budget: Number(budget.value),
+        userQty: Number(qty.value),
+        qty: effQty(Number(entry.value), Number(budget.value), Number(qty.value)),
+        slpct: Number(slpct.value),
+        tppct: Number(tppct.value),
+        slprice: side.value==='Long' ? Number(entry.value)*(1-Number(slpct.value)/100) : Number(entry.value)*(1+Number(slpct.value)/100),
+        tpprice: side.value==='Long' ? Number(entry.value)*(1+Number(tppct.value)/100) : Number(entry.value)*(1-Number(tppct.value)/100),
+        fees: feesPct(Number(fees.value), 0.12),
+        fx: Number(fx.value),
+        exit: Number(exit.value)||0,
+        exitQty: 0
+      };
+      const arr = loadTrades(); arr.unshift(t); saveTrades(arr);
+      form.reset();
+      side.value='Long'; slpct.value='0.6'; tppct.value='1.0'; fees.value='0.12'; fx.value='4.00';
+      calcSLTP();
+      render();
+    });
+
+    el('reset').onclick = () => { form.reset(); side.value='Long'; slpct.value='0.6'; tppct.value='1.0'; fees.value='0.12'; fx.value='4.00'; calcSLTP(); };
+    el('export').onclick = () => {
+      const arr = loadTrades();
+      const head = ['coin','side','entry','qty','slpct','tppct','slprice','tpprice','exit','fees','fx'];
+      const rows = [head.join(',')];
+      arr.forEach(t=>{
+        rows.push([t.coin,t.side,t.entry,t.qty,t.slpct,t.tppct,t.slprice,t.tpprice,t.exit,t.fees,t.fx].join(','));
+      });
+      const blob = new Blob([rows.join('\n')], {type:'text/csv'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'trades.csv'; a.click();
+      URL.revokeObjectURL(url);
+    };
+
+    render();
+  </script>
+</body>
+</html>
